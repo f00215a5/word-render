@@ -1,4 +1,4 @@
-# Word-First DOCX Render
+# Word Render
 
 This repository packages a Codex skill that keeps the Documents workflow for
 DOCX authoring and visual QA, but selects Microsoft Word for final rendering
@@ -20,10 +20,10 @@ Word COM is deliberately not used in unattended/server contexts. See
 
 ## Use in Codex
 
-Install this folder as the `word-first-docx-render` skill, then use this prompt:
+Install this folder as the `word-render` skill, then use this prompt:
 
 ```text
-Use $word-first-docx-render together with @documents. Create or edit the DOCX
+Use $word-render together with @documents. Create or edit the DOCX
 using Documents. For final visual QA, use Word if its capability probe passes;
 otherwise use the Documents renderer. State the selected renderer and inspect
 every PNG page before delivery.

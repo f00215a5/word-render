@@ -1,4 +1,4 @@
 interface:
-  display_name: "Word-First DOCX Render"
+  display_name: "Word Render"
   short_description: "Render DOCX with Word first and verified fallback"
-  default_prompt: "Use $word-first-docx-render with @documents to render this DOCX, preferring Word when available."
+  default_prompt: "Use $word-render with @documents to render this DOCX, preferring Word when available."

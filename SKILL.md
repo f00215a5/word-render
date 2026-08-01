@@ -1,5 +1,5 @@
 ---
-name: word-first-docx-render
+name: word-render
 description: Coordinate the Documents workflow for DOCX creation or editing while rendering final pages with installed Microsoft Word first on an interactive Windows desktop. Use when Word fidelity is required, when a user asks to prefer Word over LibreOffice, or when rendering evidence must record which renderer was used. Falls back to the installed Documents renderer when Word cannot render safely.
 ---
 
