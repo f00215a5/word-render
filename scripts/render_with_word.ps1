@@ -39,12 +39,23 @@ function Resolve-ToolPath {
     if (-not (Test-Path -LiteralPath $ExplicitPath -PathType Leaf)) {
       throw "The specified $Name path does not exist: $ExplicitPath"
     }
-    return (Resolve-Path -LiteralPath $ExplicitPath).Path
+    $toolPath = (Resolve-Path -LiteralPath $ExplicitPath).Path
+  }
+  else {
+    $command = Get-Command -Name $Name -ErrorAction SilentlyContinue
+    if (-not $command) { return $null }
+    $toolPath = $command.Source
   }
 
-  $command = Get-Command -Name $Name -ErrorAction SilentlyContinue
-  if ($command) { return $command.Source }
-  return $null
+  # Codex's pdftoppm.cmd wrapper can fail even though its bundled EXE is usable.
+  if ($Name -eq 'pdftoppm' -and [IO.Path]::GetExtension($toolPath) -ieq '.cmd') {
+    $dependencyRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $toolPath))
+    $bundledExe = Join-Path $dependencyRoot 'native\poppler\Library\bin\pdftoppm.exe'
+    if (Test-Path -LiteralPath $bundledExe -PathType Leaf) {
+      return (Resolve-Path -LiteralPath $bundledExe).Path
+    }
+  }
+  return $toolPath
 }
 
 function Release-ComObject {
