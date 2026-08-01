@@ -1,0 +1,200 @@
+<#
+.SYNOPSIS
+  Verify Microsoft Word rendering support and render a DOCX to PDF and PNGs.
+
+.DESCRIPTION
+  This Windows-only adapter never edits the source document. It verifies Word
+  by exporting a throwaway document to PDF, then uses Word to export the source
+  read-only and pdftoppm to make page-N.png images.
+#>
+[CmdletBinding()]
+param(
+  [Parameter()]
+  [string]$InputPath,
+
+  [Parameter()]
+  [string]$OutputDir,
+
+  [Parameter()]
+  [string]$PdfToPpmPath,
+
+  [ValidateRange(72, 600)]
+  [int]$Dpi = 180,
+
+  [switch]$EmitPdf,
+
+  [switch]$CheckOnly
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+function Resolve-ToolPath {
+  param(
+    [Parameter(Mandatory)][string]$Name,
+    [string]$ExplicitPath
+  )
+
+  if ($ExplicitPath) {
+    if (-not (Test-Path -LiteralPath $ExplicitPath -PathType Leaf)) {
+      throw "The specified $Name path does not exist: $ExplicitPath"
+    }
+    return (Resolve-Path -LiteralPath $ExplicitPath).Path
+  }
+
+  $command = Get-Command -Name $Name -ErrorAction SilentlyContinue
+  if ($command) { return $command.Source }
+  return $null
+}
+
+function Release-ComObject {
+  param($ComObject)
+  if ($null -ne $ComObject) {
+    try { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($ComObject) } catch { }
+  }
+}
+
+function Test-WordPdfExport {
+  $word = $null
+  $document = $null
+  $probeDirectory = Join-Path ([IO.Path]::GetTempPath()) ("codex-word-probe-" + [guid]::NewGuid().ToString('N'))
+  $probePdf = Join-Path $probeDirectory 'probe.pdf'
+
+  try {
+    New-Item -ItemType Directory -Path $probeDirectory | Out-Null
+    $word = New-Object -ComObject Word.Application
+    $word.Visible = $false
+    $word.DisplayAlerts = 0
+    try { $word.AutomationSecurity = 3 } catch { }
+
+    $document = $word.Documents.Add()
+    $document.Content.Text = 'Codex Word renderer capability probe.'
+    # wdExportFormatPDF = 17
+    $document.ExportAsFixedFormat($probePdf, 17)
+    if (-not (Test-Path -LiteralPath $probePdf -PathType Leaf) -or (Get-Item -LiteralPath $probePdf).Length -le 0) {
+      throw 'Word did not create a non-empty PDF during the capability probe.'
+    }
+
+    return [PSCustomObject]@{ Available = $true; Version = [string]$word.Version; Reason = $null }
+  }
+  catch {
+    return [PSCustomObject]@{ Available = $false; Version = $null; Reason = $_.Exception.Message }
+  }
+  finally {
+    if ($null -ne $document) {
+      try { $document.Close($false) } catch { }
+      Release-ComObject $document
+    }
+    if ($null -ne $word) {
+      try { $word.Quit() } catch { }
+      Release-ComObject $word
+    }
+    if (Test-Path -LiteralPath $probeDirectory) {
+      Remove-Item -LiteralPath $probeDirectory -Recurse -Force
+    }
+  }
+}
+
+function Export-DocxToPdfWithWord {
+  param(
+    [Parameter(Mandatory)][string]$SourcePath,
+    [Parameter(Mandatory)][string]$PdfPath
+  )
+
+  $word = $null
+  $document = $null
+  try {
+    $word = New-Object -ComObject Word.Application
+    $word.Visible = $false
+    $word.DisplayAlerts = 0
+    try { $word.AutomationSecurity = 3 } catch { }
+
+    # ConfirmConversions=false, ReadOnly=true, AddToRecentFiles=false
+    $document = $word.Documents.Open($SourcePath, $false, $true, $false)
+    $document.ExportAsFixedFormat($PdfPath, 17)
+    if (-not (Test-Path -LiteralPath $PdfPath -PathType Leaf) -or (Get-Item -LiteralPath $PdfPath).Length -le 0) {
+      throw 'Word did not create a non-empty PDF.'
+    }
+  }
+  finally {
+    if ($null -ne $document) {
+      try { $document.Close($false) } catch { }
+      Release-ComObject $document
+    }
+    if ($null -ne $word) {
+      try { $word.Quit() } catch { }
+      Release-ComObject $word
+    }
+  }
+}
+
+function Convert-PdfToPng {
+  param(
+    [Parameter(Mandatory)][string]$PdfPath,
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [Parameter(Mandatory)][string]$ConverterPath,
+    [Parameter(Mandatory)][int]$Resolution
+  )
+
+  & $ConverterPath '-png' '-r' $Resolution $PdfPath (Join-Path $OutputDirectory 'page')
+  if ($LASTEXITCODE -ne 0) { throw "pdftoppm failed with exit code $LASTEXITCODE." }
+
+  $pages = @(Get-ChildItem -LiteralPath $OutputDirectory -Filter 'page-*.png' | Sort-Object Name)
+  if ($pages.Count -eq 0) { throw 'pdftoppm completed but did not create page PNGs.' }
+  return $pages
+}
+
+$isWindowsPlatform = $env:OS -eq 'Windows_NT'
+if (-not $isWindowsPlatform) {
+  $result = [PSCustomObject]@{
+    WordPdfExport = $false
+    WordPngRender = $false
+    WordVersion = $null
+    Reason = 'Microsoft Word COM rendering is supported only on Windows.'
+  }
+  if ($CheckOnly) { $result | ConvertTo-Json -Compress; exit 0 }
+  throw $result.Reason
+}
+
+$pdfToPpm = Resolve-ToolPath -Name 'pdftoppm' -ExplicitPath $PdfToPpmPath
+$wordStatus = Test-WordPdfExport
+$wordPngRender = $wordStatus.Available -and [bool]$pdfToPpm
+
+if ($CheckOnly) {
+  [PSCustomObject]@{
+    WordPdfExport = $wordStatus.Available
+    WordPngRender = $wordPngRender
+    WordVersion = $wordStatus.Version
+    PdfToPpmPath = $pdfToPpm
+    Reason = if ($wordStatus.Available -and -not $pdfToPpm) { 'pdftoppm was not found.' } else { $wordStatus.Reason }
+  } | ConvertTo-Json -Compress
+  exit 0
+}
+
+if (-not $wordPngRender) {
+  throw "Word PNG rendering is unavailable: $(if ($wordStatus.Reason) { $wordStatus.Reason } else { 'pdftoppm was not found.' })"
+}
+if (-not $InputPath) { throw 'InputPath is required unless -CheckOnly is used.' }
+
+$sourcePath = (Resolve-Path -LiteralPath $InputPath).Path
+$stem = [IO.Path]::GetFileNameWithoutExtension($sourcePath)
+if (-not $OutputDir) { $OutputDir = Join-Path (Split-Path -Parent $sourcePath) $stem }
+$renderDirectory = [IO.Path]::GetFullPath($OutputDir)
+New-Item -ItemType Directory -Force -Path $renderDirectory | Out-Null
+$pdfPath = Join-Path $renderDirectory ($stem + '.pdf')
+
+Export-DocxToPdfWithWord -SourcePath $sourcePath -PdfPath $pdfPath
+$pages = Convert-PdfToPng -PdfPath $pdfPath -OutputDirectory $renderDirectory -ConverterPath $pdfToPpm -Resolution $Dpi
+
+$evidence = [PSCustomObject]@{
+  Renderer = 'word'
+  WordVersion = $wordStatus.Version
+  Source = $sourcePath
+  SourceSha256 = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash
+  Pdf = if ($EmitPdf) { $pdfPath } else { $null }
+  PageCount = $pages.Count
+  Pages = @($pages.FullName)
+}
+$evidence | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $renderDirectory 'render-evidence.json') -Encoding utf8
+if (-not $EmitPdf) { Remove-Item -LiteralPath $pdfPath -Force }
+$evidence | ConvertTo-Json -Depth 3
