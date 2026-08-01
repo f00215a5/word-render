@@ -1,8 +1,9 @@
 # Word Render
 
-This repository packages a Codex skill that keeps the Documents workflow for
-DOCX authoring and visual QA, but selects Microsoft Word for final rendering
-when an interactive desktop can prove that it works.
+This repository packages the `word-render` Codex plugin. Its bundled skill
+keeps the Documents workflow for DOCX authoring and visual QA, but selects
+Microsoft Word for final rendering when an interactive desktop can prove that
+it works.
 
 It does not modify or replace the Documents plugin. A skill is procedural
 guidance, not a callback API: the agent follows this skill alongside Documents.
@@ -21,7 +22,7 @@ Documents/LibreOffice fallback. See `SKILL.md` for the operational safeguards.
 
 ## Use in Codex
 
-Install this folder as the `word-render` skill, then use this prompt:
+Install the plugin from its marketplace, then use this prompt:
 
 ```text
 Use $word-render to create or edit this DOCX and render it for final visual QA.
@@ -30,15 +31,15 @@ renderer. State the selected renderer and inspect every PNG page before delivery
 ```
 
 To make the policy apply to all work in a repository, copy the renderer policy
-from `SKILL.md` into that repository's `AGENTS.md`.
+from `skills/word-render/SKILL.md` into that repository's `AGENTS.md`.
 
 ## Verification
 
-Use the cross-platform entry point from the skill folder:
+Use the cross-platform entry point from `skills/word-render/`:
 
 ```text
-<bundled-python> scripts/render_docx.py --check-only
-<bundled-python> scripts/render_docx.py input.docx --output-dir out --emit-pdf
+<bundled-python> skills/word-render/scripts/render_docx.py --check-only
+<bundled-python> skills/word-render/scripts/render_docx.py input.docx --output-dir out --emit-pdf
 ```
 
 The JSON confirms the selected route. A Word render needs `Renderer: "word"`,
