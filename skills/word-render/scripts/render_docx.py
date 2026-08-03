@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Sequence
@@ -43,6 +44,8 @@ class RenderPlan:
 WINDOWS_BACKEND = "word-com"
 MACOS_BACKEND = "word-mac-applescript"
 LIBREOFFICE_BACKEND = "documents-libreoffice"
+MACOS_PDF_SETTLE_TIMEOUT_SECONDS = 30.0
+MACOS_PDF_SETTLE_POLL_SECONDS = 0.1
 
 
 MACOS_WORD_EXPORT_SCRIPT = r'''on run argv
@@ -135,6 +138,36 @@ def format_command_failure(label: str, result: subprocess.CompletedProcess[str])
     return f"{label} failed with exit code {result.returncode}: {details}"
 
 
+def wait_for_nonempty_file(
+    path: Path,
+    timeout_seconds: float = MACOS_PDF_SETTLE_TIMEOUT_SECONDS,
+    poll_seconds: float = MACOS_PDF_SETTLE_POLL_SECONDS,
+) -> bool:
+    """Wait briefly for an asynchronously published file to become visible."""
+
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                return True
+        except OSError:
+            pass
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(poll_seconds, remaining))
+
+
+def format_missing_pdf(label: str, result: subprocess.CompletedProcess[str], pdf_path: Path) -> str:
+    details = (result.stderr or result.stdout or "no diagnostic output").strip()
+    timeout = f"{MACOS_PDF_SETTLE_TIMEOUT_SECONDS:g}"
+    return (
+        f"{label} completed with exit code 0 but did not produce a non-empty PDF at "
+        f"{pdf_path} within {timeout} seconds: {details}"
+    )
+
+
 def probe_windows_word(script_dir: Path) -> WordCapability:
     adapter = script_dir / "render_with_word.ps1"
     shell = find_executable("pwsh") or find_executable("powershell")
@@ -207,19 +240,24 @@ def probe_macos_word() -> WordCapability:
     command = macos_word_probe_command(probe_pdf)
     command[0] = osascript
     result = run_command(command)
-    pdf_export = probe_pdf.is_file() and probe_pdf.stat().st_size > 0
+    version = result.stdout.strip() or None
+    pdf_export = result.returncode == 0 and wait_for_nonempty_file(probe_pdf)
     if not pdf_export:
         probe_pdf.unlink(missing_ok=True)
+        reason = (
+            format_command_failure("Word for Mac capability probe", result)
+            if result.returncode != 0
+            else format_missing_pdf("Word for Mac capability probe", result, probe_pdf)
+        )
         return WordCapability(
             False,
             MACOS_BACKEND,
-            None,
+            version,
             converter,
-            format_command_failure("Word for Mac capability probe", result),
+            reason,
             pdf_export_available=False,
         )
 
-    version = result.stdout.strip() or None
     probe_pdf.unlink(missing_ok=True)
     if not converter:
         return WordCapability(
@@ -362,8 +400,10 @@ def run_macos_word(
         shutil.copy2(source_path, working_source)
 
         result = run_command(macos_word_export_command(working_source, working_pdf))
-        if result.returncode != 0 or not working_pdf.is_file() or working_pdf.stat().st_size == 0:
+        if result.returncode != 0:
             raise RenderError(format_command_failure("Word for Mac render", result))
+        if not wait_for_nonempty_file(working_pdf):
+            raise RenderError(format_missing_pdf("Word for Mac render", result, working_pdf))
 
         converter = run_command(
             [
