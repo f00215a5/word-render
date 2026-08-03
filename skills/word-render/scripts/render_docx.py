@@ -16,7 +16,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Sequence
@@ -48,10 +47,11 @@ LIBREOFFICE_BACKEND = "documents-libreoffice"
 
 MACOS_WORD_EXPORT_SCRIPT = r'''on run argv
 set sourceFile to POSIX file (item 1 of argv)
-set pdfFile to POSIX file (item 2 of argv)
+set pdfFile to item 2 of argv
 tell application "Microsoft Word"
     set display alerts to alerts none
-    set sourceDocument to open sourceFile
+    open sourceFile
+    set sourceDocument to active document
     save as sourceDocument file name pdfFile file format format PDF
     close sourceDocument saving no
 end tell
@@ -59,7 +59,7 @@ end run'''
 
 
 MACOS_WORD_PROBE_SCRIPT = r'''on run argv
-set pdfFile to POSIX file (item 1 of argv)
+set pdfFile to item 1 of argv
 tell application "Microsoft Word"
     set wordVersion to version
     set display alerts to alerts none
@@ -174,29 +174,53 @@ def macos_word_probe_command(pdf_path: Path) -> list[str]:
     return ["osascript", "-e", MACOS_WORD_PROBE_SCRIPT, str(pdf_path)]
 
 
+def macos_word_work_dir() -> Path:
+    """Return the persistent folder used for every Word for Mac operation."""
+
+    configured = os.environ.get("WORD_RENDER_TEMP_DIR")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return (Path.home() / ".codex" / "tmp" / "word-render").resolve()
+
+
 def probe_macos_word() -> WordCapability:
     osascript = find_executable("osascript")
     converter = find_executable("pdftoppm", os.environ.get("PDFTOPPM_PATH"))
     if not osascript:
         return WordCapability(False, MACOS_BACKEND, None, converter, "osascript was not found.")
 
-    with tempfile.TemporaryDirectory(prefix="word-render-probe-") as temporary_directory:
-        probe_pdf = Path(temporary_directory) / "probe.pdf"
-        command = macos_word_probe_command(probe_pdf)
-        command[0] = osascript
-        result = run_command(command)
-        pdf_export = probe_pdf.is_file() and probe_pdf.stat().st_size > 0
-        if not pdf_export:
-            return WordCapability(
-                False,
-                MACOS_BACKEND,
-                None,
-                converter,
-                format_command_failure("Word for Mac capability probe", result),
-                pdf_export_available=False,
-            )
+    work_dir = macos_word_work_dir()
+    try:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        probe_pdf = work_dir / f".word-render-probe-{os.getpid()}.pdf"
+        probe_pdf.unlink(missing_ok=True)
+    except OSError as error:
+        return WordCapability(
+            False,
+            MACOS_BACKEND,
+            None,
+            converter,
+            f"Word for Mac work directory is unavailable: {error}",
+            pdf_export_available=False,
+        )
 
-        version = result.stdout.strip() or None
+    command = macos_word_probe_command(probe_pdf)
+    command[0] = osascript
+    result = run_command(command)
+    pdf_export = probe_pdf.is_file() and probe_pdf.stat().st_size > 0
+    if not pdf_export:
+        probe_pdf.unlink(missing_ok=True)
+        return WordCapability(
+            False,
+            MACOS_BACKEND,
+            None,
+            converter,
+            format_command_failure("Word for Mac capability probe", result),
+            pdf_export_available=False,
+        )
+
+    version = result.stdout.strip() or None
+    probe_pdf.unlink(missing_ok=True)
     if not converter:
         return WordCapability(
             False,
@@ -326,32 +350,57 @@ def run_macos_word(
     if not capability.converter_path:
         raise RenderError("pdftoppm is required for Word for Mac PNG QA.")
 
-    pdf_path = output_dir / f"{source_path.stem}.pdf"
-    result = run_command(macos_word_export_command(source_path, pdf_path))
-    if result.returncode != 0 or not pdf_path.is_file() or pdf_path.stat().st_size == 0:
-        raise RenderError(format_command_failure("Word for Mac render", result))
+    work_dir = macos_word_work_dir()
+    job_id = os.getpid()
+    working_source = work_dir / f".word-render-input-{job_id}.docx"
+    working_pdf = work_dir / f".word-render-output-{job_id}.pdf"
+    output_pdf = output_dir / f"{source_path.stem}.pdf"
+    try:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        working_source.unlink(missing_ok=True)
+        working_pdf.unlink(missing_ok=True)
+        shutil.copy2(source_path, working_source)
 
-    converter = run_command(
-        [capability.converter_path, "-png", "-r", str(dpi), str(pdf_path), str(output_dir / "page")]
-    )
-    if converter.returncode != 0:
-        raise RenderError(format_command_failure("pdftoppm", converter))
-    pages = require_pages(output_dir)
-    evidence = {
-        "Renderer": "word",
-        "Backend": MACOS_BACKEND,
-        "Platform": sys.platform,
-        "WordVersion": capability.version,
-        "Source": str(source_path),
-        "SourceSha256": sha256(source_path),
-        "Pdf": str(pdf_path) if emit_pdf else None,
-        "PageCount": len(pages),
-        "Pages": [str(page) for page in pages],
-    }
-    write_evidence(output_dir, evidence)
-    if not emit_pdf:
-        pdf_path.unlink(missing_ok=True)
-    return evidence
+        result = run_command(macos_word_export_command(working_source, working_pdf))
+        if result.returncode != 0 or not working_pdf.is_file() or working_pdf.stat().st_size == 0:
+            raise RenderError(format_command_failure("Word for Mac render", result))
+
+        converter = run_command(
+            [
+                capability.converter_path,
+                "-png",
+                "-r",
+                str(dpi),
+                str(working_pdf),
+                str(output_dir / "page"),
+            ]
+        )
+        if converter.returncode != 0:
+            raise RenderError(format_command_failure("pdftoppm", converter))
+        pages = require_pages(output_dir)
+        if emit_pdf:
+            shutil.copy2(working_pdf, output_pdf)
+        evidence = {
+            "Renderer": "word",
+            "Backend": MACOS_BACKEND,
+            "Platform": sys.platform,
+            "WordVersion": capability.version,
+            "Source": str(source_path),
+            "SourceSha256": sha256(source_path),
+            "Pdf": str(output_pdf) if emit_pdf else None,
+            "PageCount": len(pages),
+            "Pages": [str(page) for page in pages],
+        }
+        write_evidence(output_dir, evidence)
+        return evidence
+    except OSError as error:
+        raise RenderError(f"Word for Mac work directory failed: {error}") from error
+    finally:
+        for temporary_path in (working_source, working_pdf):
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def run_documents_fallback(

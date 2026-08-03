@@ -19,6 +19,8 @@ guidance, not a callback API: the agent follows this skill alongside Documents.
 Windows uses Word COM; macOS uses Word's AppleScript dictionary. Both are
 deliberately excluded from unattended/server contexts. Linux always uses the
 Documents/LibreOffice fallback. See `SKILL.md` for the operational safeguards.
+On macOS, all Word input and intermediate PDF files use the persistent
+`~/.codex/tmp/word-render` work directory so Word needs folder access only once.
 
 ## Use in Codex
 

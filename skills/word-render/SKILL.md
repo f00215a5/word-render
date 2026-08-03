@@ -15,7 +15,10 @@ does not edit or replace the Documents plugin.
 2. Before visual QA, use this skill's cross-platform entry point:
    `scripts/render_docx.py --check-only`. Read the JSON result. On Windows or
    macOS it performs a real blank-document PDF export before it declares Word
-   usable; it is not merely an installation check.
+   usable; it is not merely an installation check. On macOS, Word reads and
+   writes only in the persistent `~/.codex/tmp/word-render` work directory, so
+   granting that folder once also covers later renders. Set
+   `WORD_RENDER_TEMP_DIR` only when a different persistent location is needed.
 3. Render the final DOCX with `scripts/render_docx.py <input.docx>` and
    `--emit-pdf` when the PDF is needed for QA. It creates `page-<N>.png`, an
    optional PDF, and `render-evidence.json` in the output directory.
@@ -57,9 +60,10 @@ for normal cross-platform work.
 - Never modify the Documents plugin package or its `render_docx.py`.
 - Use Word automation only in a logged-in, interactive Windows or macOS desktop
   session. On macOS, the first run may require the user to grant the terminal
-  Automation permission to control Microsoft Word. Do not use either Word route
-  in a service, headless VM, CI runner, or unattended scheduler; use the
-  Documents/LibreOffice fallback there.
+  Automation permission to control Microsoft Word and grant Word access to the
+  persistent work directory. Do not use either Word route in a service,
+  headless VM, CI runner, or unattended scheduler; use the Documents/LibreOffice
+  fallback there.
 - Do not install Office, LibreOffice, fonts, or PDF tools without user approval.
 - Do not silently fall back after a Word failure: `render-evidence.json` records
   the failed attempt, and final QA notes must name the selected renderer.
