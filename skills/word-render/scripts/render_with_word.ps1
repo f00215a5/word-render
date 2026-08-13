@@ -195,7 +195,7 @@ New-Item -ItemType Directory -Force -Path $renderDirectory | Out-Null
 $pdfPath = Join-Path $renderDirectory ($stem + '.pdf')
 
 Export-DocxToPdfWithWord -SourcePath $sourcePath -PdfPath $pdfPath
-$pages = Convert-PdfToPng -PdfPath $pdfPath -OutputDirectory $renderDirectory -ConverterPath $pdfToPpm -Resolution $Dpi
+$pages = @(Convert-PdfToPng -PdfPath $pdfPath -OutputDirectory $renderDirectory -ConverterPath $pdfToPpm -Resolution $Dpi)
 
 $evidence = [PSCustomObject]@{
   Renderer = 'word'
