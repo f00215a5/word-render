@@ -18,6 +18,9 @@ param(
   [Parameter()]
   [string]$PdfToPpmPath,
 
+  [Parameter()]
+  [string]$WorkDir,
+
   [ValidateRange(72, 600)]
   [int]$Dpi = 180,
 
@@ -65,10 +68,27 @@ function Release-ComObject {
   }
 }
 
+function Resolve-WordWorkDirectory {
+  param([string]$RequestedWorkDirectory)
+
+  if ([string]::IsNullOrWhiteSpace($RequestedWorkDirectory)) { return $null }
+  try {
+    $fullPath = [IO.Path]::GetFullPath($RequestedWorkDirectory)
+    New-Item -ItemType Directory -Force -Path $fullPath | Out-Null
+    return (Get-Item -LiteralPath $fullPath -ErrorAction Stop).FullName
+  }
+  catch {
+    throw "WORD_WORK_DIR_UNAVAILABLE: $($_.Exception.Message)"
+  }
+}
+
 function Test-WordPdfExport {
+  param([string]$WorkDirectory)
+
   $word = $null
   $document = $null
-  $probeDirectory = Join-Path ([IO.Path]::GetTempPath()) ("codex-word-probe-" + [guid]::NewGuid().ToString('N'))
+  $probeRoot = if ($WorkDirectory) { $WorkDirectory } else { [IO.Path]::GetTempPath() }
+  $probeDirectory = Join-Path $probeRoot ("codex-word-probe-" + [guid]::NewGuid().ToString('N'))
   $probePdf = Join-Path $probeDirectory 'probe.pdf'
 
   try {
@@ -86,10 +106,11 @@ function Test-WordPdfExport {
       throw 'Word did not create a non-empty PDF during the capability probe.'
     }
 
-    return [PSCustomObject]@{ Available = $true; Version = [string]$word.Version; Reason = $null }
+    return [PSCustomObject]@{ Available = $true; Version = [string]$word.Version; Reason = $null; ReasonCode = $null }
   }
   catch {
-    return [PSCustomObject]@{ Available = $false; Version = $null; Reason = $_.Exception.Message }
+    $reasonCode = if ($_.Exception.Message -like '*WORD_WORK_DIR_UNAVAILABLE*') { 'WORK_DIR_UNAVAILABLE' } else { 'WORD_AUTOMATION_UNAVAILABLE' }
+    return [PSCustomObject]@{ Available = $false; Version = $null; Reason = $_.Exception.Message; ReasonCode = $reasonCode }
   }
   finally {
     if ($null -ne $document) {
@@ -162,13 +183,33 @@ if (-not $isWindowsPlatform) {
     WordPngRender = $false
     WordVersion = $null
     Reason = 'Microsoft Word COM rendering is supported only on Windows.'
+    ReasonCode = 'UNSUPPORTED_PLATFORM'
   }
   if ($CheckOnly) { $result | ConvertTo-Json -Compress; exit 0 }
   throw $result.Reason
 }
 
 $pdfToPpm = Resolve-ToolPath -Name 'pdftoppm' -ExplicitPath $PdfToPpmPath
-$wordStatus = Test-WordPdfExport
+$resolvedWorkDir = $null
+try {
+  $resolvedWorkDir = Resolve-WordWorkDirectory -RequestedWorkDirectory $WorkDir
+}
+catch {
+  if ($CheckOnly) {
+    [PSCustomObject]@{
+      WordPdfExport = $false
+      WordPngRender = $false
+      WordVersion = $null
+      PdfToPpmPath = $pdfToPpm
+      Reason = $_.Exception.Message
+      ReasonCode = 'WORK_DIR_UNAVAILABLE'
+      WorkDir = $WorkDir
+    } | ConvertTo-Json -Compress
+    exit 0
+  }
+  throw
+}
+$wordStatus = Test-WordPdfExport -WorkDirectory $resolvedWorkDir
 $wordPngRender = $wordStatus.Available -and [bool]$pdfToPpm
 
 if ($CheckOnly) {
@@ -178,6 +219,8 @@ if ($CheckOnly) {
     WordVersion = $wordStatus.Version
     PdfToPpmPath = $pdfToPpm
     Reason = if ($wordStatus.Available -and -not $pdfToPpm) { 'pdftoppm was not found.' } else { $wordStatus.Reason }
+    ReasonCode = if ($wordStatus.Available -and -not $pdfToPpm) { 'PDF_CONVERTER_UNAVAILABLE' } else { $wordStatus.ReasonCode }
+    WorkDir = $resolvedWorkDir
   } | ConvertTo-Json -Compress
   exit 0
 }
@@ -193,19 +236,39 @@ if (-not $OutputDir) { $OutputDir = Join-Path (Split-Path -Parent $sourcePath) $
 $renderDirectory = [IO.Path]::GetFullPath($OutputDir)
 New-Item -ItemType Directory -Force -Path $renderDirectory | Out-Null
 $pdfPath = Join-Path $renderDirectory ($stem + '.pdf')
+$wordSourcePath = $sourcePath
+$wordPdfPath = $pdfPath
+$jobDirectory = $null
 
-Export-DocxToPdfWithWord -SourcePath $sourcePath -PdfPath $pdfPath
-$pages = Convert-PdfToPng -PdfPath $pdfPath -OutputDirectory $renderDirectory -ConverterPath $pdfToPpm -Resolution $Dpi
+try {
+  if ($resolvedWorkDir) {
+    $jobDirectory = Join-Path $resolvedWorkDir ("codex-word-job-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $jobDirectory | Out-Null
+    $wordSourcePath = Join-Path $jobDirectory ([IO.Path]::GetFileName($sourcePath))
+    $wordPdfPath = Join-Path $jobDirectory ($stem + '.pdf')
+    Copy-Item -LiteralPath $sourcePath -Destination $wordSourcePath -Force
+  }
 
-$evidence = [PSCustomObject]@{
-  Renderer = 'word'
-  WordVersion = $wordStatus.Version
-  Source = $sourcePath
-  SourceSha256 = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash
-  Pdf = if ($EmitPdf) { $pdfPath } else { $null }
-  PageCount = $pages.Count
-  Pages = @($pages.FullName)
+  Export-DocxToPdfWithWord -SourcePath $wordSourcePath -PdfPath $wordPdfPath
+  $pages = @(Convert-PdfToPng -PdfPath $wordPdfPath -OutputDirectory $renderDirectory -ConverterPath $pdfToPpm -Resolution $Dpi)
+  if ($EmitPdf -and $resolvedWorkDir) { Copy-Item -LiteralPath $wordPdfPath -Destination $pdfPath -Force }
+
+  $evidence = [PSCustomObject]@{
+    Renderer = 'word'
+    WordVersion = $wordStatus.Version
+    Source = $sourcePath
+    SourceSha256 = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash
+    Pdf = if ($EmitPdf) { $pdfPath } else { $null }
+    PageCount = $pages.Count
+    Pages = @($pages.FullName)
+    WorkDir = $resolvedWorkDir
+  }
+  $evidence | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $renderDirectory 'render-evidence.json') -Encoding utf8
+  if (-not $EmitPdf -and -not $resolvedWorkDir) { Remove-Item -LiteralPath $pdfPath -Force }
+  $evidence | ConvertTo-Json -Depth 3
 }
-$evidence | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $renderDirectory 'render-evidence.json') -Encoding utf8
-if (-not $EmitPdf) { Remove-Item -LiteralPath $pdfPath -Force }
-$evidence | ConvertTo-Json -Depth 3
+finally {
+  if ($jobDirectory -and (Test-Path -LiteralPath $jobDirectory)) {
+    Remove-Item -LiteralPath $jobDirectory -Recurse -Force
+  }
+}

@@ -1,14 +1,42 @@
 import importlib.util
+import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZIP_DEFLATED, ZipFile
 
 
 SCRIPT_PATH = Path(__file__).parents[1] / "scripts" / "render_docx.py"
+WORD_ADAPTER_PATH = Path(__file__).parents[1] / "scripts" / "render_with_word.ps1"
+
+
+def write_one_page_docx(output_path: Path) -> None:
+    content_types = '''<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>'''
+    relationships = '''<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>'''
+    document_xml = '''<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>One-page Word renderer regression probe.</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>
+  </w:body>
+</w:document>'''
+    with ZipFile(output_path, "w", ZIP_DEFLATED) as document:
+        document.writestr("[Content_Types].xml", content_types)
+        document.writestr("_rels/.rels", relationships)
+        document.writestr("word/document.xml", document_xml)
 
 
 def load_renderer_module():
@@ -40,6 +68,80 @@ class RendererSelectionTests(unittest.TestCase):
 
         self.assertEqual("word", plan.renderer)
         self.assertEqual("word-com", plan.backend)
+
+    def test_windows_probe_forwards_an_explicit_persistent_work_directory(self):
+        """A strict caller must be able to keep every Word probe under one approved root."""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            work_dir = root / "word-render"
+            script_dir = root / "scripts"
+            script_dir.mkdir()
+            (script_dir / "render_with_word.ps1").write_text("# adapter", encoding="utf-8")
+            result = subprocess.CompletedProcess(
+                [],
+                0,
+                json.dumps(
+                    {
+                        "WordPdfExport": True,
+                        "WordPngRender": True,
+                        "WordVersion": "16.0",
+                        "PdfToPpmPath": "C:/tools/pdftoppm.exe",
+                    }
+                ),
+                "",
+            )
+            with (
+                patch.object(self.renderer, "find_executable", return_value="pwsh"),
+                patch.object(self.renderer, "run_command", return_value=result) as run_command,
+            ):
+                capability = self.renderer.probe_windows_word(
+                    script_dir,
+                    work_dir=work_dir,
+                )
+
+        self.assertTrue(capability.available)
+        command = run_command.call_args.args[0]
+        self.assertEqual(str(work_dir), command[command.index("-WorkDir") + 1])
+
+    def test_deny_fallback_never_invokes_libreoffice_after_word_failure(self):
+        """UI manuals must be able to stop safely when Word loses file permissions."""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "source.docx"
+            source.write_bytes(b"DOCX")
+            output = root / "output"
+            capability = self.renderer.WordCapability(
+                available=True,
+                backend="word-com",
+                version="16.0",
+                converter_path="C:/tools/pdftoppm.exe",
+            )
+            plan = self.renderer.RenderPlan("word", "word-com", None)
+            with (
+                patch.object(
+                    self.renderer,
+                    "run_windows_word",
+                    side_effect=self.renderer.RenderError("access denied"),
+                ),
+                patch.object(self.renderer, "run_documents_fallback") as fallback,
+            ):
+                with self.assertRaisesRegex(self.renderer.RenderError, "WORD_RENDER_BLOCKED"):
+                    self.renderer.render(
+                        source,
+                        output,
+                        dpi=180,
+                        emit_pdf=False,
+                        platform_name="win32",
+                        script_dir=Path("C:/word-render/scripts"),
+                        documents_renderer=self.documents_renderer,
+                        documents_python=sys.executable,
+                        capability=capability,
+                        plan=plan,
+                        work_dir=root / "persistent-word-root",
+                        fallback_policy="deny",
+                    )
+
+        fallback.assert_not_called()
 
     def test_macos_word_export_keeps_paths_out_of_applescript_source(self):
         """A path containing quotes must be passed as an argument, never script text."""
@@ -203,15 +305,16 @@ class RendererSelectionTests(unittest.TestCase):
                     emit_pdf=True,
                 )
 
-            job_id = os.getpid()
-            working_source = work_dir / f".word-render-input-{job_id}.docx"
-            working_pdf = work_dir / f".word-render-output-{job_id}.pdf"
-            self.assertEqual(working_source, Path(commands[0][-2]))
-            self.assertEqual(working_pdf, Path(commands[0][-1]))
+            working_source = Path(commands[0][-2])
+            working_pdf = Path(commands[0][-1])
+            self.assertEqual(work_dir, working_source.parent.parent)
+            self.assertEqual(working_source.parent, working_pdf.parent)
+            self.assertTrue(working_source.parent.name.startswith("codex-word-job-"))
+            self.assertEqual("source.docx", working_source.name)
+            self.assertEqual("source.pdf", working_pdf.name)
             self.assertEqual(output / "source.pdf", Path(evidence["Pdf"]))
             self.assertTrue((output / "source.pdf").is_file())
-            self.assertFalse(working_source.exists())
-            self.assertFalse(working_pdf.exists())
+            self.assertFalse(working_source.parent.exists())
 
     def test_macos_render_uses_distinct_work_files_for_different_processes(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -255,8 +358,8 @@ class RendererSelectionTests(unittest.TestCase):
             self.assertEqual(2, len(word_commands))
             self.assertNotEqual(word_commands[0][-2], word_commands[1][-2])
             self.assertNotEqual(word_commands[0][-1], word_commands[1][-1])
-            self.assertEqual(work_dir, Path(word_commands[0][-2]).parent)
-            self.assertEqual(work_dir, Path(word_commands[1][-2]).parent)
+            self.assertEqual(work_dir, Path(word_commands[0][-2]).parent.parent)
+            self.assertEqual(work_dir, Path(word_commands[1][-2]).parent.parent)
 
     def test_linux_always_uses_documents_libreoffice(self):
         """A future Linux Word/Wine detection must not bypass the supported fallback."""
@@ -286,6 +389,85 @@ class RendererSelectionTests(unittest.TestCase):
 
         self.assertEqual(0, result.returncode)
         self.assertEqual("測試", result.stdout)
+
+    @unittest.skipUnless(
+        sys.platform.startswith("win") and shutil.which("pwsh") and shutil.which("pdftoppm"),
+        "requires an interactive Windows Word and pdftoppm environment",
+    )
+    def test_windows_adapter_writes_evidence_for_a_single_rendered_page(self):
+        """A scalar one-page result must not prevent evidence from being written."""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "one-page.docx"
+            output = root / "output"
+            work_dir = root / "persistent-word-root"
+            write_one_page_docx(source)
+
+            result = subprocess.run(
+                [
+                    shutil.which("pwsh"),
+                    "-NoProfile",
+                    "-File",
+                    str(WORD_ADAPTER_PATH),
+                    "-InputPath",
+                    str(source),
+                    "-OutputDir",
+                    str(output),
+                    "-WorkDir",
+                    str(work_dir),
+                    "-EmitPdf",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+
+            self.assertEqual(0, result.returncode, result.stderr)
+            evidence = json.loads((output / "render-evidence.json").read_text(encoding="utf-8-sig"))
+            self.assertEqual("word", evidence["Renderer"])
+            self.assertEqual(1, evidence["PageCount"])
+            self.assertEqual(1, len(evidence["Pages"]))
+            self.assertEqual(work_dir.resolve(), Path(evidence["WorkDir"]).resolve())
+            self.assertEqual([], list(work_dir.glob("codex-word-job-*")))
+
+    @unittest.skipUnless(
+        sys.platform.startswith("win") and shutil.which("pwsh") and shutil.which("pdftoppm"),
+        "requires an interactive Windows Word and pdftoppm environment",
+    )
+    def test_windows_entrypoint_uses_the_work_root_and_strict_fallback_policy(self):
+        """The public CLI must pass the UI-safe options all the way to Word."""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "entrypoint.docx"
+            output = root / "output"
+            work_dir = root / "persistent-word-root"
+            write_one_page_docx(source)
+
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    str(source),
+                    "--output-dir",
+                    str(output),
+                    "--work-dir",
+                    str(work_dir),
+                    "--fallback-policy",
+                    "deny",
+                    "--emit-pdf",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+
+            self.assertEqual(0, result.returncode, result.stderr)
+            evidence = json.loads((output / "render-evidence.json").read_text(encoding="utf-8-sig"))
+            self.assertEqual("word", evidence["Renderer"])
+            self.assertEqual(work_dir.resolve(), Path(evidence["WorkDir"]).resolve())
+            self.assertEqual([], list(work_dir.glob("codex-word-job-*")))
 
 
 if __name__ == "__main__":

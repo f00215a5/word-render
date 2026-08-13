@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Sequence
@@ -32,6 +33,7 @@ class WordCapability:
     converter_path: str | None
     reason: str | None = None
     pdf_export_available: bool | None = None
+    reason_code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,12 @@ end run'''
 
 class RenderError(RuntimeError):
     """A render operation could not produce a complete set of page images."""
+
+
+def policy_error(code: str, message: str) -> RenderError:
+    """Return a stable, human-readable error for strict callers to classify."""
+
+    return RenderError(f"[{code}] {message}")
 
 
 def is_windows(platform_name: str) -> bool:
@@ -168,7 +176,7 @@ def format_missing_pdf(label: str, result: subprocess.CompletedProcess[str], pdf
     )
 
 
-def probe_windows_word(script_dir: Path) -> WordCapability:
+def probe_windows_word(script_dir: Path, work_dir: Path | None = None) -> WordCapability:
     adapter = script_dir / "render_with_word.ps1"
     shell = find_executable("pwsh") or find_executable("powershell")
     if not adapter.is_file():
@@ -176,7 +184,10 @@ def probe_windows_word(script_dir: Path) -> WordCapability:
     if not shell:
         return WordCapability(False, WINDOWS_BACKEND, None, None, "PowerShell was not found.")
 
-    result = run_command([shell, "-NoProfile", "-File", str(adapter), "-CheckOnly"])
+    command = [shell, "-NoProfile", "-File", str(adapter), "-CheckOnly"]
+    if work_dir is not None:
+        command.extend(["-WorkDir", str(work_dir)])
+    result = run_command(command)
     if result.returncode != 0:
         return WordCapability(False, WINDOWS_BACKEND, None, None, format_command_failure("Word capability probe", result))
     try:
@@ -194,6 +205,7 @@ def probe_windows_word(script_dir: Path) -> WordCapability:
         converter_path=converter_path,
         reason=payload.get("Reason"),
         pdf_export_available=pdf_export,
+        reason_code=payload.get("ReasonCode"),
     )
 
 
@@ -207,22 +219,24 @@ def macos_word_probe_command(pdf_path: Path) -> list[str]:
     return ["osascript", "-e", MACOS_WORD_PROBE_SCRIPT, str(pdf_path)]
 
 
-def macos_word_work_dir() -> Path:
+def macos_word_work_dir(work_dir: Path | None = None) -> Path:
     """Return the persistent folder used for every Word for Mac operation."""
 
+    if work_dir is not None:
+        return work_dir.expanduser().resolve()
     configured = os.environ.get("WORD_RENDER_TEMP_DIR")
     if configured:
         return Path(configured).expanduser().resolve()
     return (Path.home() / ".codex" / "tmp" / "word-render").resolve()
 
 
-def probe_macos_word() -> WordCapability:
+def probe_macos_word(work_dir: Path | None = None) -> WordCapability:
     osascript = find_executable("osascript")
     converter = find_executable("pdftoppm", os.environ.get("PDFTOPPM_PATH"))
     if not osascript:
         return WordCapability(False, MACOS_BACKEND, None, converter, "osascript was not found.")
 
-    work_dir = macos_word_work_dir()
+    work_dir = macos_word_work_dir(work_dir)
     try:
         work_dir.mkdir(parents=True, exist_ok=True)
         probe_pdf = work_dir / f".word-render-probe-{os.getpid()}.pdf"
@@ -235,6 +249,7 @@ def probe_macos_word() -> WordCapability:
             converter,
             f"Word for Mac work directory is unavailable: {error}",
             pdf_export_available=False,
+            reason_code="WORK_DIR_UNAVAILABLE",
         )
 
     command = macos_word_probe_command(probe_pdf)
@@ -267,15 +282,20 @@ def probe_macos_word() -> WordCapability:
             None,
             "Word exported PDF, but pdftoppm was not found for PNG QA.",
             pdf_export_available=True,
+            reason_code="PDF_CONVERTER_UNAVAILABLE",
         )
     return WordCapability(True, MACOS_BACKEND, version, converter, pdf_export_available=True)
 
 
-def detect_word_capability(platform_name: str, script_dir: Path) -> WordCapability:
+def detect_word_capability(
+    platform_name: str,
+    script_dir: Path,
+    work_dir: Path | None = None,
+) -> WordCapability:
     if is_windows(platform_name):
-        return probe_windows_word(script_dir)
+        return probe_windows_word(script_dir, work_dir)
     if is_macos(platform_name):
-        return probe_macos_word()
+        return probe_macos_word(work_dir)
     return WordCapability(
         False,
         "unsupported",
@@ -283,6 +303,7 @@ def detect_word_capability(platform_name: str, script_dir: Path) -> WordCapabili
         None,
         "Word automation is not a supported renderer on this platform.",
         pdf_export_available=False,
+        reason_code="UNSUPPORTED_PLATFORM",
     )
 
 
@@ -345,6 +366,7 @@ def run_windows_word(
     output_dir: Path,
     dpi: int,
     emit_pdf: bool,
+    work_dir: Path | None = None,
 ) -> dict:
     adapter = script_dir / "render_with_word.ps1"
     shell = find_executable("pwsh") or find_executable("powershell")
@@ -363,6 +385,8 @@ def run_windows_word(
         "-Dpi",
         str(dpi),
     ]
+    if work_dir is not None:
+        command.extend(["-WorkDir", str(work_dir)])
     if emit_pdf:
         command.append("-EmitPdf")
     result = run_command(command)
@@ -384,19 +408,19 @@ def run_macos_word(
     output_dir: Path,
     dpi: int,
     emit_pdf: bool,
+    work_dir: Path | None = None,
 ) -> dict:
     if not capability.converter_path:
         raise RenderError("pdftoppm is required for Word for Mac PNG QA.")
 
-    work_dir = macos_word_work_dir()
-    job_id = os.getpid()
-    working_source = work_dir / f".word-render-input-{job_id}.docx"
-    working_pdf = work_dir / f".word-render-output-{job_id}.pdf"
+    work_dir = macos_word_work_dir(work_dir)
+    job_dir = work_dir / f"codex-word-job-{uuid.uuid4().hex}"
+    working_source = job_dir / source_path.name
+    working_pdf = job_dir / f"{source_path.stem}.pdf"
     output_pdf = output_dir / f"{source_path.stem}.pdf"
     try:
         work_dir.mkdir(parents=True, exist_ok=True)
-        working_source.unlink(missing_ok=True)
-        working_pdf.unlink(missing_ok=True)
+        job_dir.mkdir()
         shutil.copy2(source_path, working_source)
 
         result = run_command(macos_word_export_command(working_source, working_pdf))
@@ -425,6 +449,7 @@ def run_macos_word(
             "Backend": MACOS_BACKEND,
             "Platform": sys.platform,
             "WordVersion": capability.version,
+            "WorkDir": str(work_dir),
             "Source": str(source_path),
             "SourceSha256": sha256(source_path),
             "Pdf": str(output_pdf) if emit_pdf else None,
@@ -436,9 +461,9 @@ def run_macos_word(
     except OSError as error:
         raise RenderError(f"Word for Mac work directory failed: {error}") from error
     finally:
-        for temporary_path in (working_source, working_pdf):
+        if job_dir.parent == work_dir:
             try:
-                temporary_path.unlink(missing_ok=True)
+                shutil.rmtree(job_dir)
             except OSError:
                 pass
 
@@ -493,6 +518,7 @@ def capability_payload(
     capability: WordCapability,
     plan: RenderPlan,
     documents_renderer: Path | None,
+    work_dir: Path | None = None,
 ) -> dict:
     return {
         "Renderer": plan.renderer,
@@ -505,8 +531,10 @@ def capability_payload(
         "WordVersion": capability.version,
         "PdfToPpmPath": capability.converter_path,
         "Reason": capability.reason,
+        "ReasonCode": capability.reason_code,
         "FallbackReason": plan.fallback_reason,
         "DocumentsRenderer": str(documents_renderer) if documents_renderer else None,
+        "WorkDir": str(work_dir) if work_dir else None,
     }
 
 
@@ -521,25 +549,46 @@ def render(
     documents_python: str,
     capability: WordCapability,
     plan: RenderPlan,
+    work_dir: Path | None = None,
+    fallback_policy: str = "auto",
 ) -> dict:
     if not source_path.is_file():
         raise RenderError(f"Input DOCX does not exist: {source_path}")
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    if fallback_policy not in {"auto", "allow", "deny"}:
+        raise RenderError(f"Unsupported fallback policy: {fallback_policy}")
+
     word_attempt_error = None
+
+    if plan.renderer != "word" and fallback_policy == "deny":
+        detail = plan.fallback_reason or "Word rendering was not selected."
+        raise policy_error("WORD_RENDER_BLOCKED", f"LibreOffice fallback is denied. {detail}")
 
     if plan.renderer == "word":
         try:
             if plan.backend == WINDOWS_BACKEND:
-                evidence = run_windows_word(script_dir, source_path, output_dir, dpi, emit_pdf)
+                evidence = run_windows_word(
+                    script_dir,
+                    source_path,
+                    output_dir,
+                    dpi,
+                    emit_pdf,
+                    work_dir,
+                )
                 evidence["Backend"] = WINDOWS_BACKEND
                 evidence["Platform"] = platform_name
                 evidence["WordAttemptError"] = None
                 write_evidence(output_dir, evidence)
                 return evidence
-            return run_macos_word(capability, source_path, output_dir, dpi, emit_pdf)
+            return run_macos_word(capability, source_path, output_dir, dpi, emit_pdf, work_dir)
         except RenderError as error:
             word_attempt_error = str(error)
+            if fallback_policy == "deny":
+                raise policy_error(
+                    "WORD_RENDER_BLOCKED",
+                    f"Word render failed and LibreOffice fallback is denied. {word_attempt_error}",
+                ) from error
             plan = RenderPlan(
                 renderer="libreoffice",
                 backend=LIBREOFFICE_BACKEND,
@@ -575,6 +624,16 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--emit-pdf", action="store_true", help="Keep the intermediate PDF.")
     parser.add_argument("--check-only", action="store_true", help="Report the selected route without rendering a DOCX.")
     parser.add_argument(
+        "--work-dir",
+        help="Optional persistent directory that Word alone may use for probes and temporary document copies.",
+    )
+    parser.add_argument(
+        "--fallback-policy",
+        choices=("auto", "allow", "deny"),
+        default="auto",
+        help="LibreOffice behavior after Word is unavailable or fails (default: auto).",
+    )
+    parser.add_argument(
         "--documents-renderer",
         help="Explicit path to Documents' unmodified render_docx.py (or set DOCUMENTS_RENDER_DOCX).",
     )
@@ -595,12 +654,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
     script_dir = Path(__file__).resolve().parent
     platform_name = sys.platform
+    work_dir = Path(args.work_dir).expanduser().resolve() if args.work_dir else None
     documents_renderer = resolve_documents_renderer(args.documents_renderer)
-    capability = detect_word_capability(platform_name, script_dir)
+    capability = detect_word_capability(platform_name, script_dir, work_dir)
     plan = choose_renderer(platform_name, capability, documents_renderer)
 
     if args.check_only:
-        print(json.dumps(capability_payload(platform_name, capability, plan, documents_renderer), ensure_ascii=False))
+        print(
+            json.dumps(
+                capability_payload(platform_name, capability, plan, documents_renderer, work_dir),
+                ensure_ascii=False,
+            )
+        )
         return 0
 
     source_path = Path(args.input_path).expanduser().resolve()
@@ -617,6 +682,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.documents_python,
             capability,
             plan,
+            work_dir,
+            args.fallback_policy,
         )
     except RenderError as error:
         print(f"render_docx.py: {error}", file=sys.stderr)

@@ -15,10 +15,12 @@ does not edit or replace the Documents plugin.
 2. Before visual QA, use this skill's cross-platform entry point:
    `scripts/render_docx.py --check-only`. Read the JSON result. On Windows or
    macOS it performs a real blank-document PDF export before it declares Word
-   usable; it is not merely an installation check. On macOS, Word reads and
-   writes only in the persistent `~/.codex/tmp/word-render` work directory, so
-   granting that folder once also covers later renders. Set
-   `WORD_RENDER_TEMP_DIR` only when a different persistent location is needed.
+   usable; it is not merely an installation check. Pass `--work-dir
+   ~/.codex/tmp/word-render` when a caller needs one persistent, approved
+   folder. In that mode Windows and macOS both keep Word's probe and temporary
+   document/PDF access under that root; each render cleans only its job
+   subdirectory. On macOS, `WORD_RENDER_TEMP_DIR` remains a compatible default
+   when `--work-dir` is not supplied.
 3. Render the final DOCX with `scripts/render_docx.py <input.docx>` and
    `--emit-pdf` when the PDF is needed for QA. It creates `page-<N>.png`, an
    optional PDF, and `render-evidence.json` in the output directory.
@@ -39,6 +41,20 @@ Set the skill path to the directory containing this `SKILL.md`.
 <bundled-python> "$skillPath/scripts/render_docx.py" \
   "/path/document.docx" --output-dir "/path/rendered" --emit-pdf
 ```
+
+For a caller that must stop rather than use LibreOffice after a Word problem:
+
+```text
+<bundled-python> "$skillPath/scripts/render_docx.py" \
+  "/path/document.docx" --output-dir "/path/rendered" \
+  --work-dir "~/.codex/tmp/word-render" --fallback-policy deny
+```
+
+`--fallback-policy auto` is the default and preserves the historic direct-call
+behavior. `allow` explicitly permits the same fallback; `deny` emits the stable
+`[WORD_RENDER_BLOCKED]` error instead of launching Documents/LibreOffice.
+`--work-dir` is opt-in for direct callers, so existing renderer calls retain
+their prior paths and behavior.
 
 Use the Documents-provided bundled Python runtime, not a global Python. The
 entry point discovers the installed Documents `render_docx.py` for fallback.
@@ -65,5 +81,6 @@ for normal cross-platform work.
   headless VM, CI runner, or unattended scheduler; use the Documents/LibreOffice
   fallback there.
 - Do not install Office, LibreOffice, fonts, or PDF tools without user approval.
-- Do not silently fall back after a Word failure: `render-evidence.json` records
-  the failed attempt, and final QA notes must name the selected renderer.
+- When fallback is allowed, `render-evidence.json` records the failed Word
+  attempt, and final QA notes must name the selected renderer. Strict callers
+  can use `--fallback-policy deny` to stop before Documents/LibreOffice runs.
