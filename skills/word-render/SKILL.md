@@ -1,69 +1,31 @@
 ---
 name: word-render
-description: Coordinate the Documents workflow for DOCX creation or editing while rendering final pages with Microsoft Word first when a supported interactive desktop can prove it works. Use when Word fidelity is required, when a user asks to prefer Word over LibreOffice, or when rendering evidence must record which renderer was used. Falls back to the installed Documents renderer when Word cannot render safely.
+description: Render DOCX with Microsoft Word first on interactive Windows and macOS, then Documents/LibreOffice if necessary. Use for native Word fidelity, renderer preferences, evidence and page inspection.
 ---
 
-# Word-first DOCX rendering
+# Word Render
 
-Use the installed Documents skill for DOCX authoring, structural checks, and its
-render-and-inspect QA standard. This skill changes only renderer selection; it
-does not edit or replace the Documents plugin.
+Use Documents for DOCX authoring, its structural checks and visual review. Keep the installed Documents package unchanged. Use its bundled Python and the entry point below.
 
-## Workflow
+## Render a document
 
-1. Apply the Documents workflow to create or edit the DOCX.
-2. Before visual QA, use this skill's cross-platform entry point:
-   `scripts/render_docx.py --check-only`. Read the JSON result. On Windows or
-   macOS it performs a real blank-document PDF export before it declares Word
-   usable; it is not merely an installation check. On macOS, Word reads and
-   writes only in the persistent `~/.codex/tmp/word-render` work directory, so
-   granting that folder once also covers later renders. Set
-   `WORD_RENDER_TEMP_DIR` only when a different persistent location is needed.
-3. Render the final DOCX with `scripts/render_docx.py <input.docx>` and
-   `--emit-pdf` when the PDF is needed for QA. It creates `page-<N>.png`, an
-   optional PDF, and `render-evidence.json` in the output directory.
-4. Treat `Renderer: "word"` as the required proof of Word rendering. A
-   `Renderer: "libreoffice"` result is a successful Documents fallback, not a
-   Word render. If a Word attempt fails after its probe succeeds, the evidence
-   includes `WordAttemptError` and `FallbackReason`; report the final renderer.
-5. Inspect every emitted PNG at 100% zoom. Follow the Documents skill's
-   delivery rules: render artifacts are internal QA unless the user requests
-   them.
-
-## Cross-platform commands
-
-Set the skill path to the directory containing this `SKILL.md`.
+1. Finish applicable structure checks before starting Office. For a UI manual use the manual's policy wrapper and current audit report. A corrupt package or failed/stale audit stops both engines.
+2. Choose a **new QA session directory per task**, outside the deliverable. Reuse that session for glyphs, samples, revisions and final pages. Use a different output directory per artifact. Keep the Word work root stable. Run the first necessary DOCX directly. Each export checks Word itself. Skip a separate blank-document test during ordinary rendering.
 
 ```text
-<bundled-python> "$skillPath/scripts/render_docx.py" --check-only
-<bundled-python> "$skillPath/scripts/render_docx.py" \
-  "/path/document.docx" --output-dir "/path/rendered" --emit-pdf
+<bundled-python> "<skill>/scripts/render_docx.py" "<input.docx>" --session-dir "<qa>/session" --output-dir "<qa>/final" --emit-pdf
 ```
 
-Use the Documents-provided bundled Python runtime, not a global Python. The
-entry point discovers the installed Documents `render_docx.py` for fallback.
-When discovery is unavailable, pass `--documents-renderer <path>` (or set
-`DOCUMENTS_RENDER_DOCX`) and `--documents-python <path>` explicitly.
+3. Inspect the actual `render-evidence.json`, source hash, renderer, version when available, page count and **every listed PNG at 100%**. Check clipping, tables, pagination, labels and glyphs. Rerun affected checks with the final engine if it changes. Follow Documents for subsequent edits and delivery. Do not deliver internal QA files unless requested.
+4. Report the actual renderer and any failure in chat. Only successful `Renderer: word` evidence verifies native Word output. A successful LibreOffice fallback verifies its own layout. If neither succeeds, report the limitation and leave visual QA incomplete.
 
-| Environment | Selected renderer |
-| --- | --- |
-| Interactive Windows + Word COM + `pdftoppm` | Word COM |
-| Interactive macOS + Word + Automation permission + `pdftoppm` | Word for Mac AppleScript |
-| Linux, CI, container, service, missing Word route, or Word failure | Documents / LibreOffice |
+## Selection and permissions
 
-The Windows-only `scripts/render_with_word.ps1` remains available as a
-low-level adapter and regression target; agents should use `render_docx.py`
-for normal cross-platform work.
-
-## Safety and operating limits
-
-- Never modify the Documents plugin package or its `render_docx.py`.
-- Use Word automation only in a logged-in, interactive Windows or macOS desktop
-  session. On macOS, the first run may require the user to grant the terminal
-  Automation permission to control Microsoft Word and grant Word access to the
-  persistent work directory. Do not use either Word route in a service,
-  headless VM, CI runner, or unattended scheduler; use the Documents/LibreOffice
-  fallback there.
-- Do not install Office, LibreOffice, fonts, or PDF tools without user approval.
-- Do not silently fall back after a Word failure: `render-evidence.json` records
-  the failed attempt, and final QA notes must name the selected renderer.
+- Default `auto` on **both Windows and macOS** tries Word first, then Documents/LibreOffice on failure. Word requires an interactive desktop and pdftoppm. Use `--renderer libreoffice` for unattended jobs, services or CI. Linux uses Documents automatically.
+- A task-specific `--renderer auto|word|libreoffice` overrides the saved preference. `word` requires Word. `libreoffice` skips Word entirely, including checks. Existing `--fallback-policy deny` always bars LibreOffice. `allow` permits fallback without forcing it.
+- Only on an explicit request to remember a choice, use `--set-preference auto|word|libreoffice`. Use `--get-preference` to read it. These commands never launch Office. The preference is stored under `--work-dir` (default `~/.codex/tmp/word-render`, or `WORD_RENDER_TEMP_DIR`). It contains no file names, access grants or credentials.
+- After a Word failure or denied permission, reuse the session. Do not retry by changing directories. If the user corrects the problem and asks to retry, start a new session. The next independent task checks Word again.
+- On macOS keep the Word work directory fixed. Each process stages its own DOCX and PDF directly in that folder. Use separate session and output directories for concurrent tasks. Preserve existing files if a name is already in use.
+- On macOS distinguish Automation permission to control Word, file access, and Office activation. A generic denial alone cannot identify the cause. Do not expand permissions or install tools, fonts or Office automatically.
+- For a standalone environment query only, run `--check-only --session-dir "<qa>/session"`. It may trigger one blank PDF export and reuses a prior result. A proposed LibreOffice route and `DocumentsLocated` do not prove a successful conversion. Check for `Blocked` and the exit status.
+- If Documents discovery fails, pass its unmodified `--documents-renderer <path>` (or `DOCUMENTS_RENDER_DOCX`) and optionally `--documents-python <path>`. Use the Python entry point on Windows too. The PowerShell file is an internal adapter.
