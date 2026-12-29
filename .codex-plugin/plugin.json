@@ -1,6 +1,6 @@
 {
   "name": "word-render",
-  "version": "0.1.1+codex.20260803043650",
+  "version": "0.1.1+codex.20261229215817",
   "description": "Render DOCX with Microsoft Word first and a verified Documents fallback.",
   "author": {
     "name": "derick.chang"
